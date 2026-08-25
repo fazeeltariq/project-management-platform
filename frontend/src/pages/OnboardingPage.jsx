@@ -1,0 +1,63 @@
+import { useState } from "react";
+import { useAuth } from "../auth/AuthContext.jsx";
+import { errorMessage, normalizeApiError } from "../api/errors.js";
+import { Badge } from "../components/Badges.jsx";
+import { OnboardingTemplateForm } from "../components/OnboardingTemplateForm.jsx";
+import { useToast } from "../components/Toast.jsx";
+import { Button, Card, ConfirmDialog, EmptyState, ErrorState, Field, LoadingState, Modal, PageHeader, ProgressBar, Select, StatCard } from "../components/ui.jsx";
+import { useApiResource } from "../hooks/useApiResource.js";
+import { onboardingService } from "../services/onboardingService.js";
+import { formatDate, formatDateTime, percent, sentenceCase } from "../utils/formatters.js";
+import { isLeader } from "../utils/permissions.js";
+import { useWorkspace } from "../workspace/WorkspaceContext.jsx";
+
+function ProcessDetail({ process, role, user, onStep, onSupervisor, members, busy }) {
+  const leader = isLeader(role);
+  const [supervisorId, setSupervisorId] = useState(process.supervisor?._id || "");
+  const canChangeStep = (step) => leader || (step.responsibleParty === "member" && process.member?._id === user?._id) || (step.responsibleParty === "supervisor" && process.supervisor?._id === user?._id);
+  return <div className="space-y-5"><div className="grid gap-3 sm:grid-cols-3"><StatCard label="Progress" value={percent(process.completionPercentage)} /><StatCard label="Remaining" value={process.remainingSteps} /><StatCard label="Overdue" value={process.overdueSteps} tone={process.isOverdue ? "critical" : "healthy"} /></div>{leader && <div className="rounded-xl border border-slate-200 p-4"><Field label="Supervisor"><div className="flex gap-2"><Select value={supervisorId} onChange={(event) => setSupervisorId(event.target.value)}><option value="">No supervisor</option>{members.map((member) => <option key={member.user._id} value={member.user._id}>{member.user.name}</option>)}</Select><Button variant="secondary" disabled={busy} onClick={() => onSupervisor(supervisorId || null)}>Save</Button></div></Field></div>}<div className="space-y-3">{process.steps.map((step) => <div key={step._id} className={`rounded-xl border p-4 ${step.isOverdue ? "border-red-200 bg-red-50/40" : "border-slate-200"}`}><div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between"><div><div className="flex flex-wrap gap-2"><Badge value={step.completedAt ? "completed" : step.isOverdue ? "overdue" : "planned"} /><Badge value={step.responsibleParty} label={sentenceCase(step.responsibleParty)} /></div><p className="mt-2 font-bold">{step.position}. {step.title}</p><p className="mt-1 text-sm text-slate-500">{step.description || "No instructions."}</p><p className="mt-2 text-xs text-slate-500">Due {formatDate(step.dueAt)}{step.completedAt ? ` · completed ${formatDateTime(step.completedAt)}` : ""}</p></div>{canChangeStep(step) && <Button size="sm" variant={step.completedAt ? "secondary" : "primary"} disabled={busy} onClick={() => onStep(step, step.completedAt ? "pending" : "completed")}>{step.completedAt ? "Reopen" : "Complete"}</Button>}</div></div>)}</div></div>;
+}
+
+export default function OnboardingPage() {
+  const { workspace, members, role } = useWorkspace();
+  const { user } = useAuth();
+  const leader = isLeader(role);
+  const resource = useApiResource(async () => {
+    const template = await onboardingService.activeTemplate(workspace._id);
+    if (leader) { const result = await onboardingService.processes(workspace._id); return { template, processes: result.processes }; }
+    try { const process = await onboardingService.myProcess(workspace._id); return { template, processes: process ? [process] : [] }; }
+    catch (error) { if (error.response?.status === 404) return { template, processes: [] }; throw error; }
+  }, [workspace._id, leader]);
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const [archiveTemplate, setArchiveTemplate] = useState(false);
+  const [processOpen, setProcessOpen] = useState(false);
+  const [selected, setSelected] = useState(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [membershipId, setMembershipId] = useState("");
+  const [supervisorId, setSupervisorId] = useState("");
+  const [formError, setFormError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const { notify } = useToast();
+
+  if (resource.loading) return <LoadingState />;
+  if (resource.error) return <ErrorState error={resource.error} onRetry={resource.reload} />;
+  const { template, processes } = resource.data;
+  const processMemberships = new Set(processes.map((process) => process.membership?._id || process.membership));
+  const eligibleMembers = members.filter((member) => !processMemberships.has(member._id));
+  const openDetail = (process) => { setSelected(process); setProcessOpen(true); };
+  const saveTemplate = async (input) => { setBusy(true); setFormError(null); try { const result = template ? await onboardingService.updateTemplate(workspace._id, template._id, input) : await onboardingService.createTemplate(workspace._id, input); notify(result.message); setTemplateOpen(false); await resource.reload(); } catch (error) { setFormError(normalizeApiError(error)); } finally { setBusy(false); } };
+  const removeTemplate = async () => { setBusy(true); try { const result = await onboardingService.archiveTemplate(workspace._id, template._id); notify(result.message); setArchiveTemplate(false); await resource.reload(); } catch (error) { notify(errorMessage(error), "error"); } finally { setBusy(false); } };
+  const createProcess = async (event) => { event.preventDefault(); setBusy(true); setFormError(null); try { const input = { membershipId, supervisorId: supervisorId || null }; const result = await onboardingService.createProcess(workspace._id, input); notify(result.message); setCreateOpen(false); setMembershipId(""); setSupervisorId(""); await resource.reload(); } catch (error) { setFormError(normalizeApiError(error)); } finally { setBusy(false); } };
+  const updateStep = async (step, status) => { setBusy(true); try { const result = await onboardingService.updateStep(workspace._id, selected._id, step._id, status); setSelected(result.process); notify(result.message); await resource.reload(); } catch (error) { notify(errorMessage(error), "error"); } finally { setBusy(false); } };
+  const updateSupervisor = async (id) => { setBusy(true); try { const result = await onboardingService.updateSupervisor(workspace._id, selected._id, id); setSelected(result.process); notify(result.message); await resource.reload(); } catch (error) { notify(errorMessage(error), "error"); } finally { setBusy(false); } };
+
+  return <div className="space-y-7"><PageHeader eyebrow="Structured enablement" title="Member onboarding" description="Reusable, versioned checklists become measurable member-specific processes with actual deadlines." actions={leader && <>{template ? <Button variant="secondary" onClick={() => setTemplateOpen(true)}>Edit template</Button> : <Button onClick={() => setTemplateOpen(true)}>Create template</Button>}<Button onClick={() => { setFormError(null); setCreateOpen(true); }} disabled={!template || !eligibleMembers.length}>Start process</Button></>} />
+    <Card className="p-5"><div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between"><div><div className="flex flex-wrap gap-2"><Badge value={template ? "active" : "missing"} label={template ? `Active · v${template.version}` : "No active template"} /></div><h2 className="mt-3 text-lg font-bold">{template?.name || "Onboarding template not configured"}</h2><p className="mt-1 text-sm text-slate-500">{template?.description || "Workspace leaders can define one ordered onboarding workflow."}</p>{template && <p className="mt-2 text-xs font-medium text-slate-500">{template.steps.length} ordered steps · edits create version {template.version + 1}</p>}</div>{leader && template && <Button size="sm" variant="ghost" className="text-red-600" onClick={() => setArchiveTemplate(true)}>Archive</Button>}</div>{template && <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{template.steps.map((step, index) => <div key={step._id} className="rounded-xl bg-slate-50 p-3"><p className="text-xs font-bold text-brand-600">{index + 1}. {step.title}</p><p className="mt-1 text-xs text-slate-500">Due after {step.dueAfterDays} days · {sentenceCase(step.responsibleParty)}</p></div>)}</div>}</Card>
+    <div className="grid gap-3 sm:grid-cols-4"><StatCard label="Processes" value={processes.length} /><StatCard label="In progress" value={processes.filter((process) => process.status === "in_progress").length} /><StatCard label="Overdue" value={processes.filter((process) => process.status === "overdue").length} tone="critical" /><StatCard label="Completed" value={processes.filter((process) => process.status === "completed").length} tone="healthy" /></div>
+    {!processes.length ? <EmptyState title={leader ? "No onboarding processes" : "No onboarding assigned"} description={leader ? "Processes are created automatically when an invitation is accepted, or manually for an existing member." : "Your workspace membership does not have an onboarding process."} /> : <div className="grid gap-4 lg:grid-cols-2">{processes.map((process) => <button key={process._id} onClick={() => openDetail(process)} className="text-left"><Card className={`h-full p-5 transition hover:border-indigo-200 ${process.isOverdue ? "border-red-200" : ""}`}><div className="flex items-start justify-between gap-3"><div><div className="flex gap-2"><Badge value={process.status} />{!process.supervisor && <Badge value="warning" label="No supervisor" />}</div><h2 className="mt-3 font-bold">{process.member?.name || "Member onboarding"}</h2><p className="mt-1 text-xs text-slate-500">Supervisor: {process.supervisor?.name || "Not assigned"} · template v{process.templateVersion}</p></div><span className="text-brand-600">→</span></div><div className="mt-4"><ProgressBar value={process.completionPercentage} tone={process.isOverdue ? "critical" : process.status === "completed" ? "healthy" : "brand"} label={`${process.completedSteps}/${process.totalSteps} steps complete`} /></div><p className="mt-3 text-xs text-slate-500">Next due: {formatDate(process.nextDueAt, "Complete")}</p></Card></button>)}</div>}
+    <Modal open={templateOpen} onClose={() => setTemplateOpen(false)} title={template ? "Edit onboarding template" : "Create onboarding template"} description={template ? "Changes increment the template version; existing processes remain unchanged." : "The workspace can have one active template."} size="lg"><OnboardingTemplateForm key={template?._id || "new"} template={template} onSubmit={saveTemplate} onCancel={() => setTemplateOpen(false)} error={formError} busy={busy} /></Modal>
+    <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Start onboarding process"><form className="space-y-4" onSubmit={createProcess}>{formError && <div className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{formError.message}</div>}<Field label="Workspace member" required><Select required value={membershipId} onChange={(event) => setMembershipId(event.target.value)}><option value="">Select a member</option>{eligibleMembers.map((member) => <option key={member._id} value={member._id}>{member.user.name} · {member.role}</option>)}</Select></Field><Field label="Supervisor"><Select value={supervisorId} onChange={(event) => setSupervisorId(event.target.value)}><option value="">No supervisor</option>{members.map((member) => <option key={member.user._id} value={member.user._id}>{member.user.name}</option>)}</Select></Field><div className="flex justify-end gap-2"><Button variant="secondary" onClick={() => setCreateOpen(false)}>Cancel</Button><Button type="submit" disabled={busy}>{busy ? "Starting…" : "Start process"}</Button></div></form></Modal>
+    <Modal open={processOpen} onClose={() => setProcessOpen(false)} title={selected ? `${selected.member?.name || "Member"} onboarding` : "Onboarding process"} description={selected ? `${selected.templateName} · snapshot v${selected.templateVersion} · started ${formatDate(selected.startedAt)}` : ""} size="lg">{selected && <ProcessDetail process={selected} role={role} user={user} onStep={updateStep} onSupervisor={updateSupervisor} members={members} busy={busy} />}</Modal>
+    <ConfirmDialog open={archiveTemplate} onClose={() => setArchiveTemplate(false)} onConfirm={removeTemplate} title="Archive onboarding template?" description="Existing process snapshots remain intact. New invitation acceptances will not create onboarding until a new active template exists." confirmLabel="Archive template" busy={busy} />
+  </div>;
+}
